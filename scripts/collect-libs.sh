@@ -15,7 +15,10 @@ OUT="${2:?用法: collect-libs.sh <binary> <outdir>}"
 mkdir -p "$OUT"
 
 # 设备必须自己提供的（不打包）
-EXCLUDE_RE='^(ld-linux.*|libc\.so.*|libm\.so.*|libdl\.so.*|libpthread\.so.*|librt\.so.*|libresolv\.so.*|libutil\.so.*|libnsl\.so.*|libanl\.so.*|libmvec\.so.*|libthread_db.*|libEGL.*|libGLESv2.*|libGLESv1.*|libGL\.so.*|libGLX.*|libgbm\.so.*|libdrm.*|libwayland.*|libvulkan.*|libgallium.*|libglapi.*)$'
+# 注意 libvulkan 不在此列：libmpv / libplacebo 对它也是硬 NEEDED，
+# 缺了就是加载期直接失败；而我们渲染走 OpenGL 不走 Vulkan，
+# 打包一份 loader 进去无害。
+EXCLUDE_RE='^(ld-linux.*|libc\.so.*|libm\.so.*|libdl\.so.*|libpthread\.so.*|librt\.so.*|libresolv\.so.*|libutil\.so.*|libnsl\.so.*|libanl\.so.*|libmvec\.so.*|libthread_db.*|libEGL.*|libGLESv2.*|libGLESv1.*|libGL\.so.*|libGLX.*|libgbm\.so.*|libdrm.*|libwayland.*|libgallium.*|libglapi.*)$'
 
 declare -A DONE=()
 QUEUE=("$BIN")

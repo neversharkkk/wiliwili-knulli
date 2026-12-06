@@ -1,7 +1,7 @@
 name: build-wiliwili-knulli
 
 # 目标：为 Knulli (裸 DRM/KMS，无 X11/Wayland) 编译 wiliwili 的 SDL2 + GLES3 版本
-# 平台：GitHub arm64 原生 runner（非模拟），Ubuntu 24.04
+# 平台：GitHub arm64 原生 runner（非 QEMU 模拟），Ubuntu 24.04
 on:
   workflow_dispatch:
   push:
@@ -10,8 +10,6 @@ on:
 env:
   # 上游 wiliwili 锚定版本 v1.6.0，可复现构建
   WILIWILI_COMMIT: 88e5876bea9502d06f46a8656e3530684d3aaf7d
-  # Knulli 设备是 aarch64 glibc；用 glibc 2.39 构建，向下兼容
-  CFLAGS_EXTRA: ""
 
 jobs:
   build:
@@ -30,7 +28,8 @@ jobs:
             libmpv-dev libcurl4-openssl-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev \
             libasound2-dev libpulse-dev libudev-dev \
-            libwebp-dev libfreetype-dev
+            libwebp-dev libfreetype-dev libvulkan-dev \
+            libgl1-mesa-dri libegl-mesa0
 
       - name: 拉取 wiliwili 源码（含全部子模块）
         run: |
@@ -39,18 +38,18 @@ jobs:
           git checkout ${{ env.WILIWILI_COMMIT }}
           git submodule update --init --recursive --depth 1
           echo "HEAD: $(git rev-parse HEAD)"
-          echo "内嵌 SDL 版本：$(grep -m1 'set(SDL_PATCHLEVEL' library/borealis/library/lib/extern/SDL/CMakeLists.txt)"
           test -d library/borealis/library/lib/extern/SDL/src/video/kmsdrm \
-            && echo "KMSDRM 源码存在 ✓" || { echo "KMSDRM 缺失"; exit 1; }
+            && echo "KMSDRM 源码存在" || { echo "KMSDRM 缺失"; exit 1; }
 
       - name: 配置 CMake
         run: |
-          # 关键开关说明：
-          #   USE_SDL2=ON   -> 走 SDL2 后端而不是 GLFW（GLFW 需要窗口系统）
-          #   USE_GLES3=ON  -> borealis 按 GLES3 初始化上下文与 nanovg
-          #   USE_EGL=ON    -> 走 EGL 而不是 GLX
-          #   USE_SYSTEM_SDL2=OFF -> 用 borealis 内嵌 SDL 2.28.5 静态编译，运行时零 SDL 依赖
-          #   SDL_X11/WAYLAND=OFF -> 彻底断掉窗口系统，只留 KMSDRM
+          # 关键开关：
+          #   USE_SDL2=ON         走 SDL2 后端，而不是 GLFW（GLFW 需要窗口系统）
+          #   USE_GLES3=ON        borealis 按 GLES3 初始化上下文与 nanovg
+          #   USE_EGL=ON          走 EGL，不是 GLX
+          #   USE_SYSTEM_SDL2=OFF 用 borealis 内嵌 SDL 2.28.5 静态编译，运行时零 SDL 依赖
+          #   SDL_X11/WAYLAND=OFF 彻底断掉窗口系统，只留 KMSDRM
+          #   SDL_OFFSCREEN=ON    为 CI 冒烟测试保留一个可用的无头 GL 后端
           cmake -S src -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DPLATFORM_DESKTOP=ON \
@@ -64,6 +63,7 @@ jobs:
             -DSDL_X11=OFF \
             -DSDL_WAYLAND=OFF \
             -DSDL_KMSDRM=ON \
+            -DSDL_OFFSCREEN=ON \
             -DSDL_OPENGLES=ON \
             -DSDL_TEST=OFF \
             -DSDL_STATIC=ON \
@@ -79,37 +79,43 @@ jobs:
           file build/wiliwili
           file build/wiliwili | grep -q "ARM aarch64" || { echo "架构不对"; exit 1; }
           ls -lh build/wiliwili
-
-      - name: 检查 GLIBC 版本下限
-        run: |
-          echo "=== 需要的最高 GLIBC 符号版本 ==="
+          echo "=== GLIBC 符号版本上限 ==="
           objdump -T build/wiliwili 2>/dev/null \
-            | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -5
-          echo "=== 二进制依赖 ==="
-          ldd build/wiliwili || true
+            | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
 
       - name: 收集运行时依赖库
         run: bash scripts/collect-libs.sh build/wiliwili package/lib
 
-      - name: 组装 kNULLi 端口目录
+      - name: 组装 Knulli 端口目录
         run: bash scripts/assemble-port.sh
 
-      - name: 冒烟测试（无显示环境下探活，失败不阻断）
+      - name: 静态校验依赖闭合（失败即中止）
+        run: python3 scripts/verify-package.py package/wiliwili-knulli --prune
+
+      - name: 冒烟测试（offscreen 无头 GLES，验证初始化路径）
         continue-on-error: true
         run: |
           cd package/wiliwili-knulli
-          SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-            timeout 15 ./wiliwili 2>&1 | head -40 || true
+          export SDL_VIDEODRIVER=offscreen
+          export SDL_AUDIODRIVER=dummy
+          export LD_LIBRARY_PATH="$PWD/lib"
+          echo "--- 启动 wiliwili（20 秒后终止）---"
+          timeout 20 ./wiliwili 2>&1 | head -60 || true
+          echo "--- 退出 ---"
 
       - name: 打包
         run: |
           cd package
           tar -czf wiliwili-knulli-aarch64.tar.gz wiliwili-knulli
           ls -lh wiliwili-knulli-aarch64.tar.gz
-          echo "### 产物信息" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          du -sh wiliwili-knulli/*
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 产物组成"
+            echo '```'
+            du -sh wiliwili-knulli/*
+            echo '```'
+            echo "### 依赖闭合校验"
+            python3 ../scripts/verify-package.py wiliwili-knulli
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
