@@ -1,0 +1,6 @@
+# 壳脚本必须是 LF，否则在 Knulli/Linux 上执行报 $'\r': command not found
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
