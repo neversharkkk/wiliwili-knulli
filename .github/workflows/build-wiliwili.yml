@@ -1,0 +1,125 @@
+name: build-wiliwili-knulli
+
+# 目标：为 Knulli (裸 DRM/KMS，无 X11/Wayland) 编译 wiliwili 的 SDL2 + GLES3 版本
+# 平台：GitHub arm64 原生 runner（非模拟），Ubuntu 24.04
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  # 上游 wiliwili 锚定版本 v1.6.0，可复现构建
+  WILIWILI_COMMIT: 88e5876bea9502d06f46a8656e3530684d3aaf7d
+  # Knulli 设备是 aarch64 glibc；用 glibc 2.39 构建，向下兼容
+  CFLAGS_EXTRA: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - name: 检出构建仓
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git pkg-config patchelf file \
+            libmpv-dev libcurl4-openssl-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libasound2-dev libpulse-dev libudev-dev \
+            libwebp-dev libfreetype-dev
+
+      - name: 拉取 wiliwili 源码（含全部子模块）
+        run: |
+          git clone https://github.com/xfangfang/wiliwili.git src
+          cd src
+          git checkout ${{ env.WILIWILI_COMMIT }}
+          git submodule update --init --recursive --depth 1
+          echo "HEAD: $(git rev-parse HEAD)"
+          echo "内嵌 SDL 版本：$(grep -m1 'set(SDL_PATCHLEVEL' library/borealis/library/lib/extern/SDL/CMakeLists.txt)"
+          test -d library/borealis/library/lib/extern/SDL/src/video/kmsdrm \
+            && echo "KMSDRM 源码存在 ✓" || { echo "KMSDRM 缺失"; exit 1; }
+
+      - name: 配置 CMake
+        run: |
+          # 关键开关说明：
+          #   USE_SDL2=ON   -> 走 SDL2 后端而不是 GLFW（GLFW 需要窗口系统）
+          #   USE_GLES3=ON  -> borealis 按 GLES3 初始化上下文与 nanovg
+          #   USE_EGL=ON    -> 走 EGL 而不是 GLX
+          #   USE_SYSTEM_SDL2=OFF -> 用 borealis 内嵌 SDL 2.28.5 静态编译，运行时零 SDL 依赖
+          #   SDL_X11/WAYLAND=OFF -> 彻底断掉窗口系统，只留 KMSDRM
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLATFORM_DESKTOP=ON \
+            -DUSE_SDL2=ON \
+            -DUSE_GLES3=ON \
+            -DUSE_EGL=ON \
+            -DUSE_SYSTEM_SDL2=OFF \
+            -DUSE_SYSTEM_CURL=ON \
+            -DUSE_SHARED_LIB=OFF \
+            -DINSTALL=OFF \
+            -DSDL_X11=OFF \
+            -DSDL_WAYLAND=OFF \
+            -DSDL_KMSDRM=ON \
+            -DSDL_OPENGLES=ON \
+            -DSDL_TEST=OFF \
+            -DSDL_STATIC=ON \
+            -DSDL_SHARED=OFF \
+            -DMPV_SW_RENDER=OFF \
+            -DMPV_NO_FB=OFF
+
+      - name: 编译
+        run: cmake --build build --parallel "$(nproc)" 2>&1 | tee build.log
+
+      - name: 验证产物架构
+        run: |
+          file build/wiliwili
+          file build/wiliwili | grep -q "ARM aarch64" || { echo "架构不对"; exit 1; }
+          ls -lh build/wiliwili
+
+      - name: 检查 GLIBC 版本下限
+        run: |
+          echo "=== 需要的最高 GLIBC 符号版本 ==="
+          objdump -T build/wiliwili 2>/dev/null \
+            | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -5
+          echo "=== 二进制依赖 ==="
+          ldd build/wiliwili || true
+
+      - name: 收集运行时依赖库
+        run: bash scripts/collect-libs.sh build/wiliwili package/lib
+
+      - name: 组装 kNULLi 端口目录
+        run: bash scripts/assemble-port.sh
+
+      - name: 冒烟测试（无显示环境下探活，失败不阻断）
+        continue-on-error: true
+        run: |
+          cd package/wiliwili-knulli
+          SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+            timeout 15 ./wiliwili 2>&1 | head -40 || true
+
+      - name: 打包
+        run: |
+          cd package
+          tar -czf wiliwili-knulli-aarch64.tar.gz wiliwili-knulli
+          ls -lh wiliwili-knulli-aarch64.tar.gz
+          echo "### 产物信息" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          du -sh wiliwili-knulli/*
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiliwili-knulli-aarch64
+          path: |
+            package/wiliwili-knulli-aarch64.tar.gz
+            build.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
